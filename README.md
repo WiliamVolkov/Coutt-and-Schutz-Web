@@ -38,3 +38,6 @@ El bot debe poder ver los dos canales de vehículos y leer su historial. Para cr
 - Todavía no se pueden adjuntar archivos desde la web.
 - Discord se utiliza como almacenamiento; no borres los canales o mensajes que deban conservarse.
 - La web es independiente del bot existente y no requiere reemplazar `bot.py`.
+
+
+Identidad visual: el emblema oficial está en `static/img/logo-coutt-schutz.png` y se utiliza en las cabeceras de todas las páginas.
