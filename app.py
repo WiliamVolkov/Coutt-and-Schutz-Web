@@ -7,7 +7,8 @@ import requests
 from flask import Flask, render_template, redirect, request, session, url_for, flash, jsonify
 
 app = Flask(__name__)
-app.secret_key = os.getenv("FLASK_SECRET_KEY") or secrets.token_hex(32)
+FLASK_SECRET = os.getenv("FLASK_SECRET_KEY", "").strip()
+app.secret_key = FLASK_SECRET or secrets.token_hex(32)  # Solo fallback local; en Render debe configurarse FLASK_SECRET_KEY.
 app.config.update(
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE="Lax",
@@ -60,6 +61,15 @@ def inject_user():
     return {"current_user": session.get("discord_user")}
 
 
+@app.after_request
+def disable_html_cache(response):
+    if response.mimetype == "text/html":
+        response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+        response.headers["Pragma"] = "no-cache"
+        response.headers["Expires"] = "0"
+    return response
+
+
 def extract_message_text(msg):
     parts = [msg.get("content", "")]
     for embed in msg.get("embeds", []):
@@ -78,23 +88,57 @@ def extract_message_text(msg):
 
 
 def message_image(msg):
-    for embed in msg.get("embeds", []):
-        if embed.get("image", {}).get("url"):
-            return embed["image"]["url"]
-        if embed.get("thumbnail", {}).get("url"):
-            return embed["thumbnail"]["url"]
-    if msg.get("attachments"):
-        return msg["attachments"][0].get("proxy_url") or msg["attachments"][0].get("url")
+    """Devuelve una URL de imagen real de la publicación de Discord.
+
+    Discord puede colocar las imágenes en attachments, embeds o componentes
+    Components V2 (por ejemplo, media_gallery). Se priorizan adjuntos de imagen.
+    """
+    image_extensions = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".avif")
+
+    def is_image_attachment(item):
+        content_type = (item.get("content_type") or "").lower()
+        filename = (item.get("filename") or "").lower()
+        return content_type.startswith("image/") or filename.endswith(image_extensions)
+
+    # Adjuntos directos: no tomar PDFs u otros archivos por error.
+    attachments = msg.get("attachments") or []
+    for item in attachments:
+        if is_image_attachment(item):
+            return item.get("url") or item.get("proxy_url")
+
+    # Imágenes de embeds clásicos.
+    for embed in msg.get("embeds") or []:
+        for key in ("image", "thumbnail"):
+            media = embed.get(key) or {}
+            if media.get("url"):
+                return media["url"]
+
+    # Components V2: image, thumbnail, media_gallery y contenedores anidados.
     def walk(items):
         for item in items or []:
-            media_url = item.get("media", {}).get("url")
-            if media_url:
-                return media_url
+            for key in ("media", "image", "thumbnail"):
+                media = item.get(key)
+                if isinstance(media, dict) and media.get("url"):
+                    return media["url"]
             found = walk(item.get("components", []))
             if found:
                 return found
+            for gallery_item in item.get("items", []) or []:
+                media = gallery_item.get("media") or gallery_item
+                if isinstance(media, dict) and media.get("url"):
+                    return media["url"]
         return None
-    return walk(msg.get("components", []))
+
+    component_image = walk(msg.get("components", []))
+    if component_image:
+        return component_image
+
+    # Último recurso: URL de adjunto aunque Discord no haya informado MIME.
+    for item in attachments:
+        filename = (item.get("filename") or "").lower()
+        if filename.endswith(image_extensions):
+            return item.get("url") or item.get("proxy_url")
+    return None
 
 
 def read_vehicle_channel(kind, channel_id):
@@ -104,10 +148,11 @@ def read_vehicle_channel(kind, channel_id):
         messages = discord_get(f"/channels/{channel_id}/messages", params={"limit": 100})
         vehicles = []
         for msg in messages:
-            if msg.get("author", {}).get("bot") is not True:
-                continue
+            # Los anuncios pueden venir del bot, de un webhook o de una cuenta
+            # autorizada del equipo. El canal ya delimita el tipo de publicación.
             raw = extract_message_text(msg)
-            if not raw.strip():
+            image_url = message_image(msg)
+            if not raw.strip() and not image_url:
                 continue
             lines = [line.strip() for line in raw.splitlines() if line.strip()]
             title = next((re.sub(r"^[#*\s]+", "", line) for line in lines if line.startswith(("#", "**"))), "Vehículo publicado")
@@ -115,7 +160,7 @@ def read_vehicle_channel(kind, channel_id):
             price = price_match.group(1).strip().strip("*_") if price_match else "Consultar"
             vehicles.append({
                 "id": msg["id"], "title": title[:120], "price": price[:120],
-                "kind": kind, "image": message_image(msg), "text": raw[:2000],
+                "kind": kind, "image": image_url, "text": raw[:2000],
                 "url": f"https://discord.com/channels/{GUILD_ID}/{channel_id}/{msg['id']}",
             })
         vehicles.sort(key=lambda item: int(item["id"]), reverse=True)
@@ -141,9 +186,13 @@ def index():
 
 @app.route("/login")
 def login():
+    if not FLASK_SECRET:
+        flash("Falta configurar FLASK_SECRET_KEY en Render. Generá una clave fija en tu PC y guardala en Environment.")
+        return redirect(url_for("index"))
     if not all((CLIENT_ID, CLIENT_SECRET, REDIRECT_URI, GUILD_ID)):
         flash("Falta configurar DISCORD_CLIENT_ID, DISCORD_CLIENT_SECRET, DISCORD_REDIRECT_URI o DISCORD_GUILD_ID en Render.")
         return redirect(url_for("index"))
+    session.clear()
     state = secrets.token_urlsafe(32)
     session["oauth_state"] = state
     params = {
@@ -152,7 +201,6 @@ def login():
         "response_type": "code",
         "scope": "identify guilds",
         "state": state,
-        "prompt": "consent",
     }
     return redirect("https://discord.com/oauth2/authorize?" + urlencode(params))
 
@@ -191,6 +239,9 @@ def oauth_callback():
             "id": user["id"], "username": user.get("global_name") or user["username"],
             "avatar": user.get("avatar"),
         }
+        session.permanent = True
+        session.modified = True
+        app.logger.info("Discord OAuth completado para usuario %s", user.get("id"))
         return redirect(url_for("index"))
     except requests.HTTPError as exc:
         status = exc.response.status_code if exc.response is not None else "desconocido"
